@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 
 	E "github.com/metacubex/sing/common/exceptions"
@@ -30,6 +31,54 @@ import (
 var _ Device = (*StackDevice)(nil)
 
 const defaultNIC tcpip.NICID = 1
+
+const (
+	// Low-memory TCP buffer bounds for memory-constrained environments such as
+	// iOS Network Extensions. gVisor advertises roughly half of the receive
+	// buffer as TCP RWIN, so a 256 KiB ceiling keeps WAN throughput practical
+	// while preventing slow readers from retaining megabytes per connection.
+	lowMemoryTCPBufferMin     = 4 << 10
+	lowMemoryTCPBufferDefault = 32 << 10
+	lowMemoryTCPBufferMax     = 256 << 10
+)
+
+func useLowMemoryTCPBuffers() bool {
+	return withLowMemory || runtime.GOOS == "ios"
+}
+
+func configureTCPStackOptions(ipStack *stack.Stack, lowMemory bool) tcpip.Error {
+	sOpt := tcpip.TCPSACKEnabled(true)
+	if err := ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sOpt); err != nil {
+		return err
+	}
+	cOpt := tcpip.CongestionControlOption("cubic")
+	if err := ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &cOpt); err != nil {
+		return err
+	}
+	mOpt := tcpip.TCPModerateReceiveBufferOption(true)
+	if err := ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &mOpt); err != nil {
+		return err
+	}
+	if lowMemory {
+		rcvOpt := tcpip.TCPReceiveBufferSizeRangeOption{
+			Min:     lowMemoryTCPBufferMin,
+			Default: lowMemoryTCPBufferDefault,
+			Max:     lowMemoryTCPBufferMax,
+		}
+		if err := ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvOpt); err != nil {
+			return err
+		}
+		sndOpt := tcpip.TCPSendBufferSizeRangeOption{
+			Min:     lowMemoryTCPBufferMin,
+			Default: lowMemoryTCPBufferDefault,
+			Max:     lowMemoryTCPBufferMax,
+		}
+		if err := ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sndOpt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type StackDevice struct {
 	stack          *stack.Stack
@@ -88,10 +137,10 @@ func NewStackDevice(localAddresses []netip.Prefix, mtu uint32) (*StackDevice, er
 		}
 		tunDevice.localAddresses = append(tunDevice.localAddresses, prefix.Addr())
 	}
-	sOpt := tcpip.TCPSACKEnabled(true)
-	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sOpt)
-	cOpt := tcpip.CongestionControlOption("cubic")
-	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &cOpt)
+	if err = configureTCPStackOptions(ipStack, useLowMemoryTCPBuffers()); err != nil {
+		_ = tunDevice.Close()
+		return nil, E.New(err.String())
+	}
 	ipStack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: defaultNIC})
 	ipStack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: defaultNIC})
 	return tunDevice, nil

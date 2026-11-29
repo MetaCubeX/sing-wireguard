@@ -45,9 +45,17 @@ func (w *StackDevice) RegisterForward(options ForwardOptions) error {
 		// those temporary endpoints; permanent local sources remain rejected.
 		ipStack.SetAllowPromiscuousSource(defaultNIC, true)
 	}
-	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(ipStack, 0, 1024, s.tcpForward).HandlePacket)
+	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(ipStack, tcpForwarderReceiveWindow(ipStack), 1024, s.tcpForward).HandlePacket)
 	ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, s.udpForward)
 	return nil
+}
+
+func tcpForwarderReceiveWindow(ipStack *stack.Stack) int {
+	var rcvOpt tcpip.TCPReceiveBufferSizeRangeOption
+	if err := ipStack.TransportProtocolOption(tcp.ProtocolNumber, &rcvOpt); err == nil {
+		return rcvOpt.Default
+	}
+	return 0
 }
 
 func (w *stackForwarder) tcpForward(r *tcp.ForwarderRequest) {
